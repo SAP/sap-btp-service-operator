@@ -91,7 +91,7 @@ func (r *ServiceInstanceReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	ctx = context.WithValue(ctx, logutils.CorrelationIDKey, correlationID)
 
 	serviceInstance := &v1.ServiceInstance{}
-	if err := r.Client.Get(ctx, req.NamespacedName, serviceInstance); err != nil {
+	if err := r.Get(ctx, req.NamespacedName, serviceInstance); err != nil {
 		if !apierrors.IsNotFound(err) {
 			log.Error(err, "unable to fetch ServiceInstance")
 		}
@@ -148,7 +148,13 @@ func (r *ServiceInstanceReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 				}
 			}
 			log.Error(err, fmt.Sprintf("failed to get instance %s from SM", serviceInstance.Status.InstanceID))
-			return ctrl.Result{}, err
+			return utils.HandleServiceManagerError(ctx, r.Client, serviceInstance, common.Unknown, err, false)
+		}
+		cond := meta.FindStatusCondition(serviceInstance.Status.Conditions, common.ConditionReady)
+		if cond != nil && cond.Reason == common.ResourceNotFound {
+			log.Info(fmt.Sprintf("instance %s status is 'NotFound', but exist in SM, recovering it", serviceInstance.Status.InstanceID))
+			serviceInstance.Status.InstanceID = ""
+			return ctrl.Result{}, utils.UpdateStatus(ctx, r.Client, serviceInstance)
 		}
 	}
 
@@ -165,7 +171,7 @@ func (r *ServiceInstanceReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 
 	if controllerutil.AddFinalizer(serviceInstance, common.FinalizerName) {
 		log.Info(fmt.Sprintf("added finalizer '%s' to service instance", common.FinalizerName))
-		if err := r.Client.Update(ctx, serviceInstance); err != nil {
+		if err := r.Update(ctx, serviceInstance); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
@@ -194,6 +200,18 @@ func (r *ServiceInstanceReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		return r.handleInstanceSharing(ctx, serviceInstance, smClient)
 	}
 
+	if serviceInstance.Status.Ready == "true" {
+		cond := meta.FindStatusCondition(serviceInstance.Status.Conditions, common.ConditionSucceeded)
+		if cond == nil || cond.Status != metav1.ConditionTrue {
+			log.Info("updating instance status 'succeeded' to true")
+			opType := smClientTypes.CREATE
+			if cond != nil && cond.Reason == common.UpdateFailed {
+				opType = smClientTypes.UPDATE
+			}
+			utils.SetSuccessConditions(opType, serviceInstance, false)
+			return ctrl.Result{}, utils.UpdateStatus(ctx, r.Client, serviceInstance)
+		}
+	}
 	log.Info("No action required")
 	return ctrl.Result{}, nil
 }
@@ -342,7 +360,7 @@ func (r *ServiceInstanceReconciler) deleteInstance(ctx context.Context, smClient
 		}
 
 		serviceInstance.Status.InstanceID = ""
-		if err := r.Client.Status().Update(ctx, serviceInstance); err != nil {
+		if err := r.Status().Update(ctx, serviceInstance); err != nil {
 			log.Error(err, "failed to update service instance status after deletion")
 			return ctrl.Result{}, err
 		}
@@ -390,20 +408,10 @@ func (r *ServiceInstanceReconciler) handleInstanceSharing(ctx context.Context, s
 func (r *ServiceInstanceReconciler) poll(ctx context.Context, smClient sm.Client, serviceInstance *v1.ServiceInstance) (ctrl.Result, error) {
 	log := logutils.GetLogger(ctx)
 	log.Info(fmt.Sprintf("instance %s is '%s' in progress, polling operation %s", serviceInstance.Status.InstanceID, serviceInstance.Status.OperationType, serviceInstance.Status.OperationURL))
-	status, statusErr := smClient.Status(serviceInstance.Status.OperationURL, nil)
+	status, statusErr := smClient.Status(serviceInstance.Status.OperationURL, serviceInstance.Status.OperationType, nil)
 	if statusErr != nil {
 		log.Info(fmt.Sprintf("failed to fetch operation, got error from SM: %s", statusErr.Error()), "operationURL", serviceInstance.Status.OperationURL)
-		utils.SetInProgressConditions(ctx, serviceInstance.Status.OperationType, string(smClientTypes.INPROGRESS), serviceInstance, false)
-		// if failed to read operation status we cleanup the status to trigger re-sync from SM
-		freshStatus := v1.ServiceInstanceStatus{Conditions: serviceInstance.GetConditions()}
-		if utils.IsMarkedForDeletion(serviceInstance.ObjectMeta) {
-			freshStatus.InstanceID = serviceInstance.Status.InstanceID
-		}
-		serviceInstance.Status = freshStatus
-		if err := utils.UpdateStatus(ctx, r.Client, serviceInstance); err != nil {
-			log.Error(err, "failed to update status during polling")
-		}
-		return ctrl.Result{}, statusErr
+		return utils.HandleServiceManagerError(ctx, r.Client, serviceInstance, serviceInstance.Status.OperationType, statusErr, true)
 	}
 
 	if status == nil {
@@ -444,7 +452,8 @@ func (r *ServiceInstanceReconciler) poll(ctx context.Context, smClient sm.Client
 		return ctrl.Result{}, errors.New(errMsg)
 	case smClientTypes.SUCCEEDED:
 		log.Info(fmt.Sprintf("operation %s %s completed succefully", serviceInstance.Status.OperationType, serviceInstance.Status.OperationURL))
-		if serviceInstance.Status.OperationType == smClientTypes.CREATE {
+		switch serviceInstance.Status.OperationType {
+		case smClientTypes.CREATE:
 			smInstance, err := smClient.GetInstanceByID(serviceInstance.Status.InstanceID, nil)
 			if err != nil {
 				log.Error(err, fmt.Sprintf("instance %s succeeded but could not fetch it from SM", serviceInstance.Status.InstanceID))
@@ -454,7 +463,7 @@ func (r *ServiceInstanceReconciler) poll(ctx context.Context, smClient sm.Client
 				serviceInstance.Status.SubaccountID = smInstance.Labels["subaccount_id"][0]
 			}
 			serviceInstance.Status.Ready = metav1.ConditionTrue
-		} else if serviceInstance.Status.OperationType == smClientTypes.DELETE {
+		case smClientTypes.DELETE:
 			log.Info(fmt.Sprintf("instance %s deleted successfully from sm, removing finalizer", serviceInstance.Status.InstanceID))
 			if err := utils.RemoveFinalizer(ctx, r.Client, serviceInstance, common.FinalizerName); err != nil {
 				return ctrl.Result{}, err
@@ -493,7 +502,7 @@ func (r *ServiceInstanceReconciler) handleFailedAsyncProvision(ctx context.Conte
 	serviceInstance.Status.OperationURL = ""
 	serviceInstance.Status.OperationType = ""
 	serviceInstance.Status.InstanceID = ""
-	if err := r.Client.Status().Update(ctx, serviceInstance); err != nil {
+	if err := r.Status().Update(ctx, serviceInstance); err != nil {
 		log.Error(err, "handleFailedAsyncProvision failed to update service instance status after deletion")
 		return ctrl.Result{}, err
 	}
@@ -631,7 +640,7 @@ func (r *ServiceInstanceReconciler) buildSMRequestParameters(ctx context.Context
 	if instanceLabelsChanged {
 		serviceInstance.Labels = newInstanceLabels
 		log.Info("updating instance with secret labels")
-		return instanceParameters, r.Client.Update(ctx, serviceInstance)
+		return instanceParameters, r.Update(ctx, serviceInstance)
 	}
 
 	return instanceParameters, nil
@@ -662,6 +671,7 @@ func (r *ServiceInstanceReconciler) maintainFinalState(ctx context.Context, serv
 		updateHashedSpecValue(serviceInstance)
 		return ctrl.Result{}, utils.UpdateStatus(ctx, r.Client, serviceInstance)
 	}
+	log.Info("maintain finished successfully")
 	return ctrl.Result{}, nil
 }
 
@@ -696,17 +706,21 @@ func isFinalState(ctx context.Context, serviceInstance *v1.ServiceInstance) bool
 }
 
 func updateRequired(serviceInstance *v1.ServiceInstance) bool {
+	if serviceInstance.Status.ForceReconcile {
+		return true
+	}
+
+	if serviceInstance.IsSubscribedToParamSecretsChanges() {
+		return true
+	}
+
 	//update is not supported for failed instances (this can occur when instance creation was asynchronously)
 	if serviceInstance.Status.Ready != metav1.ConditionTrue {
 		return false
 	}
 
-	if serviceInstance.Status.ForceReconcile {
-		return true
-	}
-
 	cond := meta.FindStatusCondition(serviceInstance.Status.Conditions, common.ConditionSucceeded)
-	if cond != nil && cond.Reason == common.UpdateInProgress { //in case of transient error occurred
+	if cond != nil && (cond.Reason == common.UpdateInProgress || cond.Reason == common.UpdateFailed) {
 		return true
 	}
 

@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -99,7 +100,7 @@ func (r *ServiceBindingReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	ctx = context.WithValue(ctx, logutils.CorrelationIDKey, correlationID)
 
 	serviceBinding := &v1.ServiceBinding{}
-	if err := r.Client.Get(ctx, req.NamespacedName, serviceBinding); err != nil {
+	if err := r.Get(ctx, req.NamespacedName, serviceBinding); err != nil {
 		if !apierrors.IsNotFound(err) {
 			log.Error(err, "unable to fetch ServiceBinding")
 		}
@@ -133,6 +134,16 @@ func (r *ServiceBindingReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 				return ctrl.Result{}, err
 			}
 			return ctrl.Result{}, utils.RemoveFinalizer(ctx, r.Client, serviceBinding, common.FinalizerName)
+		}
+	}
+
+	if len(serviceBinding.Status.BindingID) == 0 &&
+		(len(serviceBinding.Spec.ServiceInstanceNamespace) > 0 && serviceBinding.Spec.ServiceInstanceNamespace != serviceBinding.Namespace) {
+		if !crossNamespaceBindingAllowed(serviceInstance, serviceBinding) {
+			log.Error(errors.New("service instance does not allow cross binding"), fmt.Sprintf("unable to create binding %s", serviceBinding.Name))
+			if !utils.IsMarkedForDeletion(serviceBinding.ObjectMeta) {
+				return r.handleInstanceForBindingNotFound(ctx, serviceBinding)
+			}
 		}
 	}
 
@@ -170,11 +181,18 @@ func (r *ServiceBindingReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 			serviceBinding.Status.Ready = metav1.ConditionFalse
 			return ctrl.Result{}, utils.UpdateStatus(ctx, r.Client, serviceBinding)
 		}
+
+		cond := meta.FindStatusCondition(serviceBinding.Status.Conditions, common.ConditionReady)
+		if cond != nil && cond.Reason == common.ResourceNotFound {
+			log.Info(fmt.Sprintf("binding %s status is 'NotFound', but exist in SM, recovering it", serviceBinding.Status.BindingID))
+			serviceBinding.Status.BindingID = ""
+			return ctrl.Result{}, utils.UpdateStatus(ctx, r.Client, serviceBinding)
+		}
 	}
 
 	if controllerutil.AddFinalizer(serviceBinding, common.FinalizerName) {
 		log.Info(fmt.Sprintf("added finalizer '%s' to service binding", common.FinalizerName))
-		if err := r.Client.Update(ctx, serviceBinding); err != nil {
+		if err := r.Update(ctx, serviceBinding); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
@@ -386,21 +404,36 @@ func (r *ServiceBindingReconciler) poll(ctx context.Context, smClient sm.Client,
 	log := logutils.GetLogger(ctx)
 	log.Info(fmt.Sprintf("binding resource is in progress, found operation url %s", serviceBinding.Status.OperationURL))
 
-	status, statusErr := smClient.Status(serviceBinding.Status.OperationURL, nil)
+	status, statusErr := smClient.Status(serviceBinding.Status.OperationURL, serviceBinding.Status.OperationType, nil)
 	if statusErr != nil {
-		log.Info(fmt.Sprintf("failed to fetch operation, got error from SM: %s", statusErr.Error()), "operationURL", serviceBinding.Status.OperationURL)
-		utils.SetInProgressConditions(ctx, serviceBinding.Status.OperationType, string(smClientTypes.INPROGRESS), serviceBinding, false)
-		freshStatus := v1.ServiceBindingStatus{
-			Conditions: serviceBinding.GetConditions(),
+		log.Info(fmt.Sprintf("failed to fetch operation, got error from SM: %s", statusErr.Error()), "operationURL", serviceBinding.Status.OperationURL, "operationType", serviceBinding.Status.OperationType)
+		if serviceBinding.Status.OperationType == smClientTypes.DELETE {
+			var smError *sm.ServiceManagerError
+			if ok := errors.As(statusErr, &smError); ok && smError.StatusCode == http.StatusInternalServerError {
+				log.Info("sm returned 500 for polling delete operation, checking if binding still exist")
+				if _, err := smClient.GetBindingByID(serviceBinding.Status.BindingID, nil); err != nil {
+					if ok = errors.As(err, &smError); ok {
+						log.Error(smError, fmt.Sprintf("SM returned status code %d", smError.StatusCode))
+						if smError.StatusCode == http.StatusNotFound {
+							log.Info("binding does not exist in SM after deletion, deleting binding secret")
+							if _, err := r.deleteSecretAndRemoveFinalizer(ctx, serviceBinding); err != nil {
+								log.Error(err, "failed to delete binding secret and remove finalizer after delete operation completed")
+								return ctrl.Result{}, err
+							}
+							serviceBinding.Status.BindingID = ""
+							serviceBinding.Status.OperationURL = ""
+							serviceBinding.Status.OperationType = ""
+							r.Retries.Reset(types.NamespacedName{Name: serviceBinding.Name, Namespace: serviceBinding.Namespace})
+							return ctrl.Result{}, utils.UpdateStatus(ctx, r.Client, serviceBinding)
+						}
+					}
+					log.Info("status error is not 'SM not found', return error and poll again")
+					return ctrl.Result{}, statusErr
+				}
+			}
 		}
-		if utils.IsMarkedForDeletion(serviceBinding.ObjectMeta) {
-			freshStatus.BindingID = serviceBinding.Status.BindingID
-		}
-		serviceBinding.Status = freshStatus
-		if err := utils.UpdateStatus(ctx, r.Client, serviceBinding); err != nil {
-			log.Error(err, "failed to update status during polling")
-		}
-		return ctrl.Result{}, statusErr
+		log.Info("status error is 'SM not found' for delete operation, return error and poll again")
+		return utils.HandleServiceManagerError(ctx, r.Client, serviceBinding, serviceBinding.Status.OperationType, statusErr, true)
 	}
 
 	if status == nil {
@@ -499,7 +532,7 @@ func (r *ServiceBindingReconciler) handleFailedAsyncBinding(ctx context.Context,
 	serviceBinding.Status.OperationURL = ""
 	serviceBinding.Status.OperationType = ""
 	serviceBinding.Status.BindingID = ""
-	if err := r.Client.Status().Update(ctx, serviceBinding); err != nil {
+	if err := r.Status().Update(ctx, serviceBinding); err != nil {
 		log.Error(err, "handleFailedAsyncBinding failed to update service binding status after deletion")
 		return ctrl.Result{}, err
 	}
@@ -548,15 +581,27 @@ func (r *ServiceBindingReconciler) maintainSecret(ctx context.Context, smClient 
 	log := logutils.GetLogger(ctx)
 	if common.GetObservedGeneration(serviceBinding) == serviceBinding.Generation {
 		log.Info("observed generation is up to date, checking if secret exists")
-		if _, err := r.getSecret(ctx, serviceBinding.Namespace, serviceBinding.Spec.SecretName); err == nil {
-			log.Info("secret exists, no need to maintain secret")
-			return nil
+		if secret, err := r.getSecret(ctx, serviceBinding.Namespace, serviceBinding.Spec.SecretName); err == nil {
+			if secret.Annotations != nil && fmt.Sprintf("%d", serviceBinding.Generation) == secret.Annotations["bindingGeneration"] {
+				log.Info("secret exists for current generation, no need to maintain secret")
+				cond := meta.FindStatusCondition(serviceBinding.Status.Conditions, common.ConditionSucceeded)
+				if cond == nil || cond.Status == metav1.ConditionFalse {
+					log.Info("secret is updated with current binding generation, updating success condition for binding")
+					utils.SetSuccessConditions(smClientTypes.UPDATE, serviceBinding, false)
+					return utils.UpdateStatus(ctx, r.Client, serviceBinding)
+				}
+				return nil
+			}
+		} else {
+			log.Error(err, "failed to get binding secret, will maintain secret")
+			if apierrors.IsNotFound(err) {
+				log.Info("secret does not exist for binding")
+				r.Recorder.Eventf(serviceBinding, nil, corev1.EventTypeWarning, "SecretDeleted", "SecretDeleted", "SecretDeleted")
+			}
 		}
-
-		log.Info("binding's secret was not found")
-		r.Recorder.Eventf(serviceBinding, nil, corev1.EventTypeWarning, "SecretDeleted", "SecretDeleted", "SecretDeleted")
 	}
 
+	// secret not exist or not generated from binding's current generation
 	log.Info("maintaining binding's secret")
 	smBinding, err := smClient.GetBindingByID(serviceBinding.Status.BindingID, nil)
 	if err != nil {
@@ -568,12 +613,12 @@ func (r *ServiceBindingReconciler) maintainSecret(ctx context.Context, smClient 
 			if err = r.storeBindingSecret(ctx, serviceBinding, smBinding); err != nil {
 				return err
 			}
-			log.Info("Updating binding", "bindingID", smBinding.ID)
+			log.Info("Updating binding status", "bindingID", smBinding.ID)
 			utils.SetSuccessConditions(smClientTypes.UPDATE, serviceBinding, false)
+			return utils.UpdateStatus(ctx, r.Client, serviceBinding)
 		}
 	}
-
-	return utils.UpdateStatus(ctx, r.Client, serviceBinding)
+	return nil
 }
 
 func (r *ServiceBindingReconciler) getServiceInstanceForBinding(ctx context.Context, binding *v1.ServiceBinding) (*v1.ServiceInstance, error) {
@@ -584,7 +629,7 @@ func (r *ServiceBindingReconciler) getServiceInstanceForBinding(ctx context.Cont
 		namespace = binding.Spec.ServiceInstanceNamespace
 	}
 	log.Info(fmt.Sprintf("getting service instance named %s in namespace %s for binding %s in namespace %s", binding.Spec.ServiceInstanceName, namespace, binding.Name, binding.Namespace))
-	if err := r.Client.Get(ctx, types.NamespacedName{Name: binding.Spec.ServiceInstanceName, Namespace: namespace}, serviceInstance); err != nil {
+	if err := r.Get(ctx, types.NamespacedName{Name: binding.Spec.ServiceInstanceName, Namespace: namespace}, serviceInstance); err != nil {
 		return serviceInstance, err
 	}
 
@@ -654,6 +699,7 @@ func (r *ServiceBindingReconciler) storeBindingSecret(ctx context.Context, k8sBi
 		secret.Annotations = map[string]string{}
 	}
 	secret.Annotations["binding"] = k8sBinding.Name
+	secret.Annotations["bindingGeneration"] = fmt.Sprintf("%d", k8sBinding.Generation)
 
 	return r.createOrUpdateBindingSecret(ctx, k8sBinding, secret)
 }
@@ -781,7 +827,7 @@ func (r *ServiceBindingReconciler) createOrUpdateBindingSecret(ctx context.Conte
 	log := logutils.GetLogger(ctx)
 	dbSecret := &corev1.Secret{}
 	create := false
-	if err := r.Client.Get(ctx, types.NamespacedName{Name: binding.Spec.SecretName, Namespace: binding.Namespace}, dbSecret); err != nil {
+	if err := r.Get(ctx, types.NamespacedName{Name: binding.Spec.SecretName, Namespace: binding.Namespace}, dbSecret); err != nil {
 		if !apierrors.IsNotFound(err) {
 			return err
 		}
@@ -790,7 +836,7 @@ func (r *ServiceBindingReconciler) createOrUpdateBindingSecret(ctx context.Conte
 
 	if create {
 		log.Info("Creating binding secret", "name", secret.Name)
-		if err := r.Client.Create(ctx, secret); err != nil {
+		if err := r.Create(ctx, secret); err != nil {
 			if !apierrors.IsAlreadyExists(err) {
 				return err
 			}
@@ -805,14 +851,14 @@ func (r *ServiceBindingReconciler) createOrUpdateBindingSecret(ctx context.Conte
 	dbSecret.StringData = secret.StringData
 	dbSecret.Labels = secret.Labels
 	dbSecret.Annotations = secret.Annotations
-	return r.Client.Update(ctx, dbSecret)
+	return r.Update(ctx, dbSecret)
 }
 
 func (r *ServiceBindingReconciler) deleteBindingSecret(ctx context.Context, binding *v1.ServiceBinding) error {
 	log := logutils.GetLogger(ctx)
 	log.Info("Deleting binding secret")
 	bindingSecret := &corev1.Secret{}
-	if err := r.Client.Get(ctx, types.NamespacedName{
+	if err := r.Get(ctx, types.NamespacedName{
 		Namespace: binding.Namespace,
 		Name:      binding.Spec.SecretName,
 	}, bindingSecret); err != nil {
@@ -827,7 +873,7 @@ func (r *ServiceBindingReconciler) deleteBindingSecret(ctx context.Context, bind
 	}
 	bindingSecret = bindingSecret.DeepCopy()
 
-	if err := r.Client.Delete(ctx, bindingSecret); err != nil {
+	if err := r.Delete(ctx, bindingSecret); err != nil {
 		log.Error(err, "Failed to delete binding secret")
 		return err
 	}
@@ -973,7 +1019,7 @@ func (r *ServiceBindingReconciler) rotateCredentials(ctx context.Context, bindin
 	}
 
 	bindings := &v1.ServiceBindingList{}
-	err := r.Client.List(ctx, bindings, client.MatchingLabels{common.StaleBindingIDLabel: binding.Status.BindingID}, client.InNamespace(binding.Namespace))
+	err := r.List(ctx, bindings, client.MatchingLabels{common.StaleBindingIDLabel: binding.Status.BindingID}, client.InNamespace(binding.Namespace))
 	if err != nil {
 		return false, err
 	}
@@ -1013,7 +1059,7 @@ func (r *ServiceBindingReconciler) removeForceRotateAnnotationIfNeeded(ctx conte
 		if _, ok := binding.Annotations[common.ForceRotateAnnotation]; ok {
 			log.Info("Credentials rotation - deleting force rotate annotation")
 			delete(binding.Annotations, common.ForceRotateAnnotation)
-			return r.Client.Update(ctx, binding)
+			return r.Update(ctx, binding)
 		}
 	}
 	return nil
@@ -1034,7 +1080,7 @@ func (r *ServiceBindingReconciler) createOldBinding(ctx context.Context, suffix 
 	}
 	oldBinding.Labels = map[string]string{
 		common.StaleBindingIDLabel:         binding.Status.BindingID,
-		common.StaleBindingRotationOfLabel: truncateString(binding.Name, 63),
+		common.StaleBindingRotationOfLabel: utils.TruncateStringToValidLabelValue(binding.Name, 63),
 	}
 	oldBinding.Annotations = map[string]string{
 		common.StaleBindingOrigBindingNameAnnotation: binding.Name,
@@ -1044,7 +1090,7 @@ func (r *ServiceBindingReconciler) createOldBinding(ctx context.Context, suffix 
 	spec.SecretName = spec.SecretName + suffix
 	spec.ExternalName = spec.ExternalName + suffix
 	oldBinding.Spec = *spec
-	return r.Client.Create(ctx, oldBinding)
+	return r.Create(ctx, oldBinding)
 }
 
 func (r *ServiceBindingReconciler) handleStaleServiceBinding(ctx context.Context, serviceBinding *v1.ServiceBinding) (ctrl.Result, error) {
@@ -1055,19 +1101,19 @@ func (r *ServiceBindingReconciler) handleStaleServiceBinding(ctx context.Context
 		//the stale binding should be deleted otherwise it will remain forever
 		if originalBindingName, ok = serviceBinding.Labels[common.StaleBindingRotationOfLabel]; !ok {
 			log.Info("missing rotationOf label/annotation, unable to fetch original binding, deleting stale")
-			return ctrl.Result{}, r.Client.Delete(ctx, serviceBinding)
+			return ctrl.Result{}, r.Delete(ctx, serviceBinding)
 		}
 	}
 	origBinding := &v1.ServiceBinding{}
-	if err := r.Client.Get(ctx, types.NamespacedName{Namespace: serviceBinding.Namespace, Name: originalBindingName}, origBinding); err != nil {
+	if err := r.Get(ctx, types.NamespacedName{Namespace: serviceBinding.Namespace, Name: originalBindingName}, origBinding); err != nil {
 		if apierrors.IsNotFound(err) {
 			log.Info("original binding not found, deleting stale binding")
-			return ctrl.Result{}, r.Client.Delete(ctx, serviceBinding)
+			return ctrl.Result{}, r.Delete(ctx, serviceBinding)
 		}
 		return ctrl.Result{}, err
 	}
 	if meta.IsStatusConditionTrue(origBinding.Status.Conditions, common.ConditionReady) {
-		return ctrl.Result{}, r.Client.Delete(ctx, serviceBinding)
+		return ctrl.Result{}, r.Delete(ctx, serviceBinding)
 	}
 
 	log.Info("not deleting stale binding since original binding is not ready")
@@ -1109,13 +1155,13 @@ func (r *ServiceBindingReconciler) handleInstanceForBindingNotFound(ctx context.
 	if len(serviceBinding.Spec.ServiceInstanceNamespace) > 0 {
 		instanceNamespace = serviceBinding.Spec.ServiceInstanceNamespace
 	}
-	errMsg := fmt.Sprintf("couldn't find the service instance '%s' in namespace '%s'", serviceBinding.Spec.ServiceInstanceName, instanceNamespace)
-	log.Info(errMsg)
-	utils.SetBlockedCondition(ctx, errMsg, serviceBinding)
+	err := fmt.Errorf("couldn't find the service instance '%s' in namespace '%s' or instance does not allow cross namespace binding", serviceBinding.Spec.ServiceInstanceName, instanceNamespace)
+	log.Error(err, "unable to create binding")
+	utils.SetBlockedCondition(ctx, err.Error(), serviceBinding)
 	if updateErr := utils.UpdateStatus(ctx, r.Client, serviceBinding); updateErr != nil {
 		return ctrl.Result{}, updateErr
 	}
-	return ctrl.Result{}, fmt.Errorf("instance %s not found in namespace %s", serviceBinding.Spec.ServiceInstanceName, instanceNamespace)
+	return ctrl.Result{}, err
 }
 
 func isStaleServiceBinding(binding *v1.ServiceBinding) bool {
@@ -1212,13 +1258,6 @@ func singleKeyMap(credentialsMap map[string][]byte, key string) (map[string][]by
 	}, nil
 }
 
-func truncateString(str string, length int) string {
-	if len(str) > length {
-		return str[:length]
-	}
-	return str
-}
-
 func isBindingExistInSM(smClient sm.Client, instance *v1.ServiceInstance, bindingID string, log logr.Logger) (bool, error) {
 	log.Info("checking if k8s instance status is NotFound")
 	instanceReadyCond := meta.FindStatusCondition(instance.GetConditions(), common.ConditionReady)
@@ -1240,4 +1279,21 @@ func isBindingExistInSM(smClient sm.Client, instance *v1.ServiceInstance, bindin
 	}
 	log.Info("binding found in SM")
 	return true, nil
+}
+
+func crossNamespaceBindingAllowed(instance *v1.ServiceInstance, binding *v1.ServiceBinding) bool {
+	if len(instance.Annotations) == 0 {
+		return true
+	}
+
+	if allowed, ok := instance.Annotations[common.AllowCrossNamespaceBindingAnnotation]; allowed == "true" || !ok {
+		if namespaces, ok := instance.Annotations[common.AllowedNamespacesForBindingAnnotation]; ok {
+			allowedNamespaces := strings.Split(namespaces, ",")
+			if !slices.Contains(allowedNamespaces, binding.Namespace) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }

@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -64,7 +65,7 @@ type Client interface {
 	ListOfferings(*Parameters) (*types.ServiceOfferings, error)
 	ListPlans(*Parameters) (*types.ServicePlans, error)
 
-	Status(string, *Parameters) (*types.Operation, error)
+	Status(string, types.OperationCategory, *Parameters) (*types.Operation, error)
 
 	// Call makes HTTP request to the Service Manager server with authentication.
 	// It should be used only in case there is no already implemented method for such an operation
@@ -226,9 +227,19 @@ func (client *serviceManagerClient) GetBindingByID(id string, q *Parameters) (*t
 	return binding, err
 }
 
-func (client *serviceManagerClient) Status(url string, q *Parameters) (*types.Operation, error) {
+func (client *serviceManagerClient) Status(url string, operationType types.OperationCategory, q *Parameters) (*types.Operation, error) {
 	operation := &types.Operation{}
 	err := client.get(operation, url, q)
+
+	//when polling for delete and resource was already deleted SM returns 404 - operation completed successfully
+	if operationType == types.DELETE {
+		var smError *ServiceManagerError
+		if ok := errors.As(err, &smError); ok {
+			if smError.StatusCode == http.StatusNotFound {
+				return &types.Operation{State: types.SUCCEEDED}, nil
+			}
+		}
+	}
 
 	return operation, err
 }
@@ -294,7 +305,7 @@ func (client *serviceManagerClient) RenameBinding(id, newName, newK8SName string
 
 func (client *serviceManagerClient) list(items interface{}, url string, q *Parameters) error {
 	itemsType := reflect.TypeOf(items)
-	if itemsType.Kind() != reflect.Ptr || itemsType.Elem().Kind() != reflect.Slice {
+	if itemsType.Kind() != reflect.Pointer || itemsType.Elem().Kind() != reflect.Slice {
 		return fmt.Errorf("items should be a pointer to a slice, but got %v", itemsType)
 	}
 
@@ -639,7 +650,7 @@ type listResponse struct {
 
 func (li *listIterator) nextPage(items interface{}, maxItems int) (more bool, count int64, err error) {
 	itemsType := reflect.TypeOf(items)
-	if itemsType != nil && (itemsType.Kind() != reflect.Ptr || itemsType.Elem().Kind() != reflect.Slice) {
+	if itemsType != nil && (itemsType.Kind() != reflect.Pointer || itemsType.Elem().Kind() != reflect.Slice) {
 		return false, -1, fmt.Errorf("items should be nil or a pointer to a slice, but got %v", itemsType)
 	}
 

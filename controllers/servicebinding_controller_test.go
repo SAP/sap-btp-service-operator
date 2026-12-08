@@ -470,7 +470,7 @@ var _ = Describe("ServiceBinding controller", func() {
 				It("should fail with the error returned from SM and create a new binding", func() {
 					errorMessage := "no binding for you"
 
-					fakeClient.StatusStub = func(url string, parameters *sm.Parameters) (*smClientTypes.Operation, error) {
+					fakeClient.StatusStub = func(url string, operationType smClientTypes.OperationCategory, parameters *sm.Parameters) (*smClientTypes.Operation, error) {
 						if strings.Contains(url, "successful-binding-id") {
 							return &smClientTypes.Operation{
 								Type:        smClientTypes.CREATE,
@@ -1093,7 +1093,6 @@ stringData:
 				BeforeEach(func() {
 					fakeClient.UnbindReturns(sm.BuildOperationURL("an-operation-id", fakeBindingID, smClientTypes.ServiceBindingsURL), nil)
 					fakeClient.StatusReturns(nil, fmt.Errorf("no polling for you"))
-					//fakeClient.GetBindingByIDReturns(&smClientTypes.ServiceBinding{ID: fakeBindingID, LastOperation: &smClientTypes.Operation{State: smClientTypes.SUCCEEDED, Type: smClientTypes.CREATE}}, nil)
 				})
 
 				It("should recover and eventually succeed", func() {
@@ -1104,9 +1103,13 @@ stringData:
 							return false
 						}
 						cond := meta.FindStatusCondition(createdBinding.GetConditions(), common.ConditionSucceeded)
-						return cond != nil && strings.Contains(cond.Message, string(smClientTypes.INPROGRESS))
+						return cond != nil && cond.Message == "no polling for you"
 					}, timeout, interval).Should(BeTrue())
-					fakeClient.UnbindReturns("", nil)
+					fakeClient.StatusReturns(&smClientTypes.Operation{
+						Type:        smClientTypes.DELETE,
+						State:       smClientTypes.SUCCEEDED,
+						Description: "deleted",
+					}, nil)
 					deleteAndWait(ctx, createdBinding)
 				})
 			})
@@ -1140,6 +1143,7 @@ stringData:
 							ServiceBindings: []smClientTypes.ServiceBinding{*fakeBinding(testCase.lastOpState)},
 						}, nil)
 					fakeClient.StatusReturns(&smClientTypes.Operation{ResourceID: fakeBindingID, State: smClientTypes.INPROGRESS}, nil)
+					fakeClient.GetBindingByIDReturns(fakeBinding(testCase.lastOpState), nil)
 				})
 
 				AfterEach(func() {
@@ -1389,6 +1393,7 @@ stringData:
 				fakeClient.BindReturns(&smClientTypes.ServiceBinding{ID: bindingID, Credentials: json.RawMessage(`{"secret_key": "secret_value", "escaped": "{\"escaped_key\":\"escaped_val\"}"}`)}, "", nil)
 				fakeClient.RenameBindingReturns(nil, nil)
 				binding = createAndValidateBinding(ctx, longBindingName, bindingTestNamespace, instanceName, "", longBindingName, "", bindingID)
+				fakeClient.GetBindingByIDReturns(&smClientTypes.ServiceBinding{ID: bindingID, Credentials: json.RawMessage(`{"secret_key": "secret_value"}`)}, nil)
 				fakeClient.ListBindingsStub = func(params *sm.Parameters) (*smClientTypes.ServiceBindings, error) {
 					if params == nil || params.FieldQuery == nil || len(params.FieldQuery) == 0 {
 						return nil, nil
@@ -1461,7 +1466,7 @@ stringData:
 				Expect(oldBinding.Annotations[common.StaleBindingOrigBindingNameAnnotation]).To(Equal(longBindingName))
 				Expect(len(oldBinding.Labels)).To(Equal(2))
 				Expect(oldBinding.Labels[common.StaleBindingIDLabel]).To(Equal(origBindingID))
-				Expect(oldBinding.Labels[common.StaleBindingRotationOfLabel]).To(Equal(truncateString(binding.Name, 63)))
+				Expect(oldBinding.Labels[common.StaleBindingRotationOfLabel]).To(Equal(utils.TruncateStringToValidLabelValue(binding.Name, 63)))
 
 				secret = getSecret(ctx, oldBinding.Spec.SecretName, bindingTestNamespace, true)
 				val = secret.Data["secret_key2"]
@@ -1475,6 +1480,10 @@ stringData:
 		var serviceInstanceInAnotherNamespace *v1.ServiceInstance
 		BeforeEach(func() {
 			serviceInstanceInAnotherNamespace = createInstance(ctx, instanceName, testNamespace, instanceExternalName)
+			serviceInstanceInAnotherNamespace.Annotations = map[string]string{
+				common.AllowCrossNamespaceBindingAnnotation: "true",
+			}
+			Expect(k8sClient.Update(ctx, serviceInstanceInAnotherNamespace)).To(Succeed())
 		})
 
 		AfterEach(func() {
@@ -1492,6 +1501,113 @@ stringData:
 
 				By("Verify binding secret created")
 				getSecret(ctx, createdBinding.Spec.SecretName, createdBinding.Namespace, true)
+			})
+		})
+
+		When("cross namespace annotation is not set on the instance", func() {
+			BeforeEach(func() {
+				serviceInstanceInAnotherNamespace.Annotations = nil
+				Expect(k8sClient.Update(ctx, serviceInstanceInAnotherNamespace)).To(Succeed())
+			})
+			AfterEach(func() {
+				if crossBinding != nil {
+					deleteAndWait(ctx, crossBinding)
+					crossBinding = nil
+				}
+			})
+			It("should succeed", func() {
+				crossBinding, err := createBindingWithoutAssertions(ctx, bindingName, bindingTestNamespace, instanceName, testNamespace, "cross-binding-external-name", "", false)
+				Expect(err).ToNot(HaveOccurred())
+
+				By("Verify binding secret created")
+				getSecret(ctx, crossBinding.Spec.SecretName, crossBinding.Namespace, true)
+			})
+		})
+
+		When("cross namespace annotation is set to false on the instance", func() {
+			BeforeEach(func() {
+				serviceInstanceInAnotherNamespace.Annotations[common.AllowCrossNamespaceBindingAnnotation] = "false"
+				Expect(k8sClient.Update(ctx, serviceInstanceInAnotherNamespace)).To(Succeed())
+			})
+			AfterEach(func() {
+				if crossBinding != nil {
+					deleteAndWait(ctx, crossBinding)
+					crossBinding = nil
+				}
+			})
+			It("should fail", func() {
+				var err error
+				crossBinding, err = createBindingWithoutAssertions(ctx, bindingName, bindingTestNamespace, instanceName, testNamespace, "cross-binding-external-name", "", false)
+				Expect(err).ToNot(HaveOccurred())
+				waitForResourceCondition(ctx, crossBinding, common.ConditionSucceeded, metav1.ConditionFalse, common.Blocked,
+					fmt.Sprintf("couldn't find the service instance '%s' in namespace '%s' or instance does not allow cross namespace binding", instanceName, testNamespace))
+			})
+		})
+
+		Context("allowed namespaces annotation", func() {
+			AfterEach(func() {
+				if crossBinding != nil {
+					deleteAndWait(ctx, crossBinding)
+					crossBinding = nil
+				}
+			})
+
+			When("binding namespace is in the allowed list", func() {
+				BeforeEach(func() {
+					serviceInstanceInAnotherNamespace.Annotations[common.AllowedNamespacesForBindingAnnotation] = bindingTestNamespace
+					Expect(k8sClient.Update(ctx, serviceInstanceInAnotherNamespace)).To(Succeed())
+				})
+				It("should succeed", func() {
+					crossBinding = createAndValidateBinding(ctx, bindingName, bindingTestNamespace, instanceName, testNamespace, "cross-binding-external-name", "", fakeBindingID)
+					getSecret(ctx, crossBinding.Spec.SecretName, crossBinding.Namespace, true)
+				})
+			})
+
+			When("binding namespace is in the allowed list among multiple namespaces", func() {
+				BeforeEach(func() {
+					serviceInstanceInAnotherNamespace.Annotations[common.AllowedNamespacesForBindingAnnotation] = "other-ns," + bindingTestNamespace + ",another-ns"
+					Expect(k8sClient.Update(ctx, serviceInstanceInAnotherNamespace)).To(Succeed())
+				})
+				It("should succeed", func() {
+					crossBinding = createAndValidateBinding(ctx, bindingName, bindingTestNamespace, instanceName, testNamespace, "cross-binding-external-name", "", fakeBindingID)
+					getSecret(ctx, crossBinding.Spec.SecretName, crossBinding.Namespace, true)
+				})
+			})
+
+			When("binding namespace is NOT in the allowed list", func() {
+				BeforeEach(func() {
+					serviceInstanceInAnotherNamespace.Annotations[common.AllowedNamespacesForBindingAnnotation] = "other-ns,another-ns"
+					Expect(k8sClient.Update(ctx, serviceInstanceInAnotherNamespace)).To(Succeed())
+				})
+				It("should fail with not-allowed condition", func() {
+					var err error
+					crossBinding, err = createBindingWithoutAssertions(ctx, bindingName, bindingTestNamespace, instanceName, testNamespace, "cross-binding-external-name", "", false)
+					Expect(err).ToNot(HaveOccurred())
+					waitForResourceCondition(ctx, crossBinding, common.ConditionSucceeded, metav1.ConditionFalse, common.Blocked,
+						fmt.Sprintf("couldn't find the service instance '%s' in namespace '%s' or instance does not allow cross namespace binding", instanceName, testNamespace))
+				})
+			})
+
+			When("only AllowedNamespacesForBindingAnnotation is set (AllowCrossNamespaceBindingAnnotation absent)", func() {
+				BeforeEach(func() {
+					serviceInstanceInAnotherNamespace.Annotations = map[string]string{
+						common.AllowedNamespacesForBindingAnnotation: bindingTestNamespace,
+					}
+					Expect(k8sClient.Update(ctx, serviceInstanceInAnotherNamespace)).To(Succeed())
+				})
+				It("should succeed when binding namespace is in the allowed list", func() {
+					crossBinding = createAndValidateBinding(ctx, bindingName, bindingTestNamespace, instanceName, testNamespace, "cross-binding-external-name", "", fakeBindingID)
+					getSecret(ctx, crossBinding.Spec.SecretName, crossBinding.Namespace, true)
+				})
+				It("should fail when binding namespace is NOT in the allowed list", func() {
+					serviceInstanceInAnotherNamespace.Annotations[common.AllowedNamespacesForBindingAnnotation] = "other-ns,another-ns"
+					Expect(k8sClient.Update(ctx, serviceInstanceInAnotherNamespace)).To(Succeed())
+					var err error
+					crossBinding, err = createBindingWithoutAssertions(ctx, bindingName, bindingTestNamespace, instanceName, testNamespace, "cross-binding-external-name", "", false)
+					Expect(err).ToNot(HaveOccurred())
+					waitForResourceCondition(ctx, crossBinding, common.ConditionSucceeded, metav1.ConditionFalse, common.Blocked,
+						fmt.Sprintf("couldn't find the service instance '%s' in namespace '%s' or instance does not allow cross namespace binding", instanceName, testNamespace))
+				})
 			})
 		})
 

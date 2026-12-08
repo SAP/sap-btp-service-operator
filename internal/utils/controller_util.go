@@ -66,7 +66,7 @@ func NormalizeCredentials(credentialsJSON json.RawMessage) (map[string][]byte, [
 	normalized := make(map[string][]byte)
 	metadata := make([]SecretMetadataProperty, 0)
 	for propertyName, value := range credentialsMap {
-		keyString := strings.Replace(propertyName, " ", "_", -1)
+		keyString := strings.ReplaceAll(propertyName, " ", "_")
 		normalizedValue, typpe, err := serialize(value)
 		if err != nil {
 			return nil, nil, err
@@ -119,7 +119,7 @@ func HandleServiceManagerError(ctx context.Context, k8sClient client.Client, res
 	if ok := errors.As(err, &smError); ok {
 		if smError.StatusCode == http.StatusTooManyRequests {
 			log.Info(fmt.Sprintf("SM returned 429 (%s), requeueing...", smError.Error()))
-			return handleRateLimitError(ctx, k8sClient, resource, operationType, smError)
+			return handleRateLimitError(ctx, smError)
 		}
 	}
 
@@ -135,7 +135,7 @@ func HandleCredRotationError(ctx context.Context, k8sClient client.Client, bindi
 	if ok := errors.As(err, &smError); ok {
 		if smError.StatusCode == http.StatusTooManyRequests {
 			log.Info(fmt.Sprintf("SM returned 429 (%s), requeueing...", smError.Error()))
-			return handleRateLimitError(ctx, k8sClient, binding, common.Unknown, smError)
+			return handleRateLimitError(ctx, smError)
 		}
 		log.Info(fmt.Sprintf("SM returned error: %s", smError.Error()))
 	}
@@ -206,8 +206,11 @@ func AddWatchForSecretIfNeeded(ctx context.Context, k8sClient client.Client, sec
 }
 
 func RemoveWatchForSecret(ctx context.Context, k8sClient client.Client, secretKey apimachinerytypes.NamespacedName, instanceUID string) error {
+	log := logutils.GetLogger(ctx)
+	log.Info(fmt.Sprintf("removing secret watch annotation for instance %s, secret key: %v", instanceUID, secretKey))
 	secret := &corev1.Secret{}
-	if err := k8sClient.Get(ctx, secretKey, secret); err != nil {
+	if err := GetSecretWithFallback(ctx, secretKey, secret); err != nil {
+		log.Error(err, fmt.Sprintf("failed to get secret %s, unable to remove watch", secretKey.Name))
 		return client.IgnoreNotFound(err)
 	}
 
@@ -223,6 +226,7 @@ func RemoveWatchForSecret(ctx context.Context, k8sClient client.Client, secretKe
 		delete(secret.Labels, common.WatchSecretLabel)
 		controllerutil.RemoveFinalizer(secret, common.FinalizerName)
 	}
+
 	return k8sClient.Update(ctx, secret)
 }
 
@@ -243,7 +247,7 @@ func HandleInstanceSharingError(ctx context.Context, k8sClient client.Client, ob
 		errMsg = smError.Error()
 
 		if smError.StatusCode == http.StatusTooManyRequests {
-			return handleRateLimitError(ctx, k8sClient, object, common.Unknown, smError)
+			return handleRateLimitError(ctx, smError)
 		} else if reason == common.ShareFailed &&
 			(smError.StatusCode == http.StatusBadRequest || smError.StatusCode == http.StatusInternalServerError) {
 			/* non-transient error may occur only when sharing
@@ -262,14 +266,8 @@ func HandleInstanceSharingError(ctx context.Context, k8sClient client.Client, ob
 	return ctrl.Result{}, err
 }
 
-func handleRateLimitError(ctx context.Context, sClient client.Client, resource common.SAPBTPResource, operationType smClientTypes.OperationCategory, smError *sm.ServiceManagerError) (ctrl.Result, error) {
+func handleRateLimitError(ctx context.Context, smError *sm.ServiceManagerError) (ctrl.Result, error) {
 	log := logutils.GetLogger(ctx)
-	SetInProgressConditions(ctx, operationType, "", resource, false)
-	if updateErr := UpdateStatus(ctx, sClient, resource); updateErr != nil {
-		log.Info("failed to update status after rate limit error")
-		return ctrl.Result{}, updateErr
-	}
-
 	retryAfterStr := smError.ResponseHeaders.Get("Retry-After")
 	if len(retryAfterStr) > 0 {
 		log.Info(fmt.Sprintf("SM returned 429 with Retry-After: %s, requeueing after it...", retryAfterStr))
@@ -282,6 +280,7 @@ func handleRateLimitError(ctx context.Context, sClient client.Client, resource c
 		}
 	}
 
+	log.Error(smError, "invalid Retry-After header, using default requeue time")
 	return ctrl.Result{}, smError
 }
 
@@ -297,4 +296,11 @@ func serialize(value interface{}) ([]byte, format, error) {
 		return nil, UNKNOWN, err
 	}
 	return data, JSON, nil
+}
+
+func TruncateStringToValidLabelValue(str string, length int) string {
+	if len(str) > length {
+		return strings.TrimRight(str[:length], "-_.")
+	}
+	return str
 }

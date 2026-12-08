@@ -13,6 +13,7 @@ The SAP BTP service operator is based on the [Kubernetes Operator pattern](https
 - [Prerequisites for Deployment](#prerequisites-for-deployment)
 - [Installation and Setup](#installation-and-setup)
 - [Managing Access Permissions](#managing-access-permissions)
+- [Limited Cache Mode](#limited-cache-mode)
 - [Configuring Multiple Subaccounts](#configuring-multiple-subaccounts)
 - [Using the SAP BTP Service Operator](#using-the-sap-btp-service-operator)
 - [Creating Service Instances](#creating-service-instances)
@@ -197,6 +198,30 @@ By default, the SAP BTP operator has cluster-wide permissions. You can also limi
 ```
 
 **Note**: If `allow_cluster_access` is set to `true`, then the `allowed_namespaces` parameter is ignored.
+
+### Limited Cache Mode
+
+In clusters with a large number of Secrets and ConfigMaps, the operator's default behavior of caching all such resources cluster-wide can exhaust available memory and cause the operator to crash. Limited cache mode addresses this by restricting the informer cache to only the Secrets and ConfigMaps that are used by the BTP operator.
+
+This mode is enabled by default in Kyma environments and can be activated in any cluster where memory pressure is a concern.
+
+### How It Works
+
+When limited cache mode is enabled:
+
+The controller-runtime informer cache only watches Secrets and ConfigMaps that carry the label `services.cloud.sap.com/managed-by-sap-btp-operator=true`. All other Secrets and ConfigMaps are excluded from the in-memory cache.
+
+**Important**: When this mode is enabled, every Secret used by the operator (including credentials secrets and parameter secrets referenced via `parametersFrom`) must carry the label `services.cloud.sap.com/managed-by-sap-btp-operator=true`, otherwise the operator will not be able to read/watch them.
+
+### Enabling Limited Cache Mode
+
+Set the following Helm parameter during installation or upgrade:
+
+```bash
+--set manager.enable_limited_cache=true
+```
+
+[Back to top](#table-of-contents)
 
 [Back to top](#table-of-contents)
 
@@ -410,6 +435,43 @@ my-secret   Opaque   5      32s
 ```
 
 See [Using Secrets](https://kubernetes.io/docs/concepts/configuration/secret/) to learn about different options on how to use the credentials from your application running in the Kubernetes cluster.
+
+#### Creating a Service Binding for a Service Instance in a Different Namespace
+
+By default, a `ServiceBinding` is created in the same namespace as the service instance it refers to. To bind an application in one namespace to a service instance in another namespace, set the `serviceInstanceNamespace` field of the `ServiceBinding` to the namespace of the service instance:
+
+```yaml
+apiVersion: services.cloud.sap.com/v1
+kind: ServiceBinding
+metadata:
+  name: sample-binding
+  namespace: app-namespace-a
+spec:
+  serviceInstanceName: sample-instance
+  serviceInstanceNamespace: instance-namespace
+```
+
+Service instances allow service bindings from other namespaces by default. As the owner of a service instance, you can restrict this with two annotations on the service instance:
+
+* `services.cloud.sap.com/allowCrossNamespaceBinding: "false"` blocks all service bindings from other namespaces. Service bindings in the namespace of the service instance are not affected.
+* `services.cloud.sap.com/allowedNamespacesForBinding` allows service bindings from the listed namespaces only. The value is a comma-separated list of namespaces, without spaces.
+
+```yaml
+apiVersion: services.cloud.sap.com/v1
+kind: ServiceInstance
+metadata:
+  name: sample-instance
+  namespace: instance-namespace
+  annotations:
+    services.cloud.sap.com/allowedNamespacesForBinding: "app-namespace-a,app-namespace-b"
+spec:
+  serviceOfferingName: sample-service
+  servicePlanName: sample-plan
+```
+
+If the service instance does not allow the binding, because it is annotated with `services.cloud.sap.com/allowCrossNamespaceBinding: "false"`, or because the binding's namespace is not on the `services.cloud.sap.com/allowedNamespacesForBinding` list, the binding is not created. Its `Succeeded` condition is set to `false` with the reason `Blocked` and the message `couldn't find the service instance 'sample-instance' in namespace 'instance-namespace' or instance does not allow cross namespace binding`. This is the same message that appears when the service instance does not exist. The operator retries automatically: once the service instance allows the binding, the binding is created without any further action on your side.
+
+The same conditions apply when the credentials of a cross-namespace service binding are rotated (see [Automating Service Binding Rotation](#automating-service-binding-rotation)): the rotation creates a new service binding, which is created only if the service instance allows it at that time.
 
 [Back to top](#table-of-contents)
 
@@ -820,6 +882,8 @@ secret-parameter: |
 | Parameter | Type | Description |
 |-----------|------|-------------|
 | `services.cloud.sap.com/preventDeletion` | `map[string]string` | You can prevent deletion of any service instance by adding the following annotation: `services.cloud.sap.com/preventDeletion: "true"`. To enable back the deletion of the instance, either remove the annotation or set it to `false`. |
+| `services.cloud.sap.com/allowCrossNamespaceBinding` | `map[string]string` | Set to `"false"` if you do not want to allow service bindings from other namespaces for the service instance. By default, they are allowed. See [Creating a Service Binding for a Service Instance in a Different Namespace](#creating-a-service-binding-for-a-service-instance-in-a-different-namespace). |
+| `services.cloud.sap.com/allowedNamespacesForBinding` | `map[string]string` | Limits cross-namespace service bindings to specific namespaces. The value is a comma-separated list, without spaces, of the namespaces in which service bindings for the instance can be created, for example: `services.cloud.sap.com/allowedNamespacesForBinding: "namespace-a,namespace-b"`. A service binding in a namespace that is not on the list is not created (an empty value allows no namespace). If this annotation is not set, service bindings for the instance can be created in any namespace. The annotation has no effect when the service instance is annotated with `services.cloud.sap.com/allowCrossNamespaceBinding: "false"`. |
 
 ### Service Binding Properties
 
@@ -828,7 +892,7 @@ secret-parameter: |
 | Parameter | Type | Description |
 |-----------|------|-------------|
 | `serviceInstanceName*` | `string` | The Kubernetes name of the service instance to bind. |
-| `serviceInstanceNamespace` | `string` | The namespace of the service instance to bind, if not specified the default is the binding’s namespace. |
+| `serviceInstanceNamespace` | `string` | The namespace of the service instance to bind, if not specified the default is the binding’s namespace. A service binding can reference a service instance in a different namespace unless the owner of the service instance has restricted this with the annotations `services.cloud.sap.com/allowCrossNamespaceBinding` or `services.cloud.sap.com/allowedNamespacesForBinding`. See [Creating a Service Binding for a Service Instance in a Different Namespace](#creating-a-service-binding-for-a-service-instance-in-a-different-namespace). |
 | `externalName` | `string` | The name for the service binding in SAP BTP, defaults to the binding `metadata.name` if not specified. |
 | `secretName` | `string` | The name of the secret where the credentials are stored, defaults to the binding `metadata.name` if not specified. |
 | `secretKey` | `string` | The secret key is a part of the Secret object, which stores service-binding data (credentials) received from the broker. When the secret key is used, all the credentials are stored under a single key. This makes it a convenient way to store credentials data in one file when using volumeMounts. [Example](#service-binding-secret-formats) |
@@ -967,6 +1031,35 @@ btp delete services/binding \
 
 **Note**: `force_k8s_binding` is supported only for Kubernetes instances that are in the `Delete Failed` state.
 
+### Binding creation fails with "instance not found", but the instance exists in a different namespace
+
+My `ServiceBinding` references a service instance in a different namespace through `serviceInstanceNamespace`. The instance exists and is ready, but the binding is not created and the message says the instance was not found. This can also happen when the credentials of a binding that worked before are rotated: rotation creates a new binding, which is subject to the same checks. Its `Succeeded` condition is `false` with the reason `Blocked` and the message `couldn't find the service instance '<instance-name>' in namespace '<instance-namespace>' or instance does not allow cross namespace binding`.
+
+**Solution**
+
+The service instance restricts service bindings from other namespaces. The operator reports a missing instance and an instance that does not allow cross-namespace binding with the same message, so that the annotations cannot be used to discover service instances in other namespaces.
+
+1. Check that `serviceInstanceName` and `serviceInstanceNamespace` in the binding are correct.
+2. Check the annotations of the service instance:
+
+   ```bash
+   kubectl get serviceinstance <instance-name> -n <instance-namespace> -o jsonpath='{.metadata.annotations}'
+   ```
+
+3. If the service instance is annotated with `services.cloud.sap.com/allowCrossNamespaceBinding: "false"`, remove the annotation:
+
+   ```bash
+   kubectl annotate serviceinstance <instance-name> services.cloud.sap.com/allowCrossNamespaceBinding- -n <instance-namespace>
+   ```
+
+4. If the service instance carries the `services.cloud.sap.com/allowedNamespacesForBinding` annotation, make sure the namespace of the binding is on the list. The list is comma-separated, without spaces:
+
+   ```bash
+   kubectl annotate serviceinstance <instance-name> services.cloud.sap.com/allowedNamespacesForBinding=<namespace-a>,<namespace-b> -n <instance-namespace> --overwrite
+   ```
+
+The operator retries the binding automatically after the service instance allows it. See [Creating a Service Binding for a Service Instance in a Different Namespace](#creating-a-service-binding-for-a-service-instance-in-a-different-namespace).
+
 ### Cluster is unavailable, and I still have service instances and bindings
 
 I cannot delete service instances and bindings because the cluster in which they were created is no longer available.
@@ -1031,6 +1124,39 @@ If a Kubernetes custom resource (CR) representing an SAP BTP service instance or
    - If the connection is not re-established, verify that the cluster ID in your Kubernetes cluster matches the one associated with the SAP BTP service instance or binding. You can find the cluster ID in the context details visible in the cockpit or BTP CLI. If the IDs don’t match, reconfigure your cluster with the correct ID.
 
 You’re welcome to raise issues related to feature requests, bugs, or give general feedback on this project’s [GitHub Issues page](https://github.com/sap/sap-btp-service-operator/issues). The SAP BTP service operator project maintainers will respond to the best of their abilities.
+
+### ServiceInstance/ServiceBinding is not updated when a watched parameters Secret is modified
+
+I have a `ServiceInstance` configured with `parametersFrom` referencing a Secret, and `watchParametersFromChanges: true`, but updating the Secret does not trigger an update of the service instance.
+
+**Solution**
+
+If [limited cache mode](#limited-cache-mode) is enabled, the operator only watches Secrets that carry the label `services.cloud.sap.com/managed-by-sap-btp-operator=true`. A Secret without this label is not tracked by the operator’s informer, so changes to it go undetected.
+
+Add the label to the parameters Secret:
+
+```bash
+kubectl label secret <secret-name> services.cloud.sap.com/managed-by-sap-btp-operator=true
+```
+
+Or include it in the Secret manifest:
+
+```yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: <secret-name>
+  labels:
+    services.cloud.sap.com/managed-by-sap-btp-operator: "true"
+type: Opaque
+stringData:
+  secret-parameter: |
+    {
+      "key": "value"
+    }
+```
+
+After labeling the Secret, the operator will detect subsequent changes and reconcile the `ServiceInstance` accordingly.
 
 [Back to top](#table-of-contents)
 
