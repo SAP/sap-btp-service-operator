@@ -14,7 +14,7 @@ import (
 const templateMaxElements = int(templateOutputMaxBytes) / 128
 
 func templateAllocationError() error {
-	return fmt.Errorf("Secret template function exceeds its allocation limit")
+	return fmt.Errorf("secret template function exceeds its allocation limit")
 }
 
 func boundedTemplateRange(start, stop, step int) ([]int, error) {
@@ -218,7 +218,7 @@ func (b *templateBudget) beforeCall(name string, args []interface{}, inputSize i
 		}
 		cost := complexity(re)
 		if cost > b.work/max(1, inputSize) {
-			return fmt.Errorf("Secret template regex exceeds its work limit")
+			return fmt.Errorf("secret template regex exceeds its work limit")
 		}
 		if err := b.reserve(cost * max(1, inputSize)); err != nil {
 			return err

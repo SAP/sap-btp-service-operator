@@ -27,14 +27,14 @@ func newTemplateBudget() *templateBudget {
 func (b *templateBudget) step() (bool, error) {
 	b.steps--
 	if b.steps < 0 || time.Now().After(b.deadline) {
-		return false, fmt.Errorf("Secret template exceeds its execution limit")
+		return false, fmt.Errorf("secret template exceeds its execution limit")
 	}
 	return false, nil
 }
 
 func (b *templateBudget) reserve(size int) error {
 	if size < 0 || size > b.work {
-		return fmt.Errorf("Secret template exceeds its work limit")
+		return fmt.Errorf("secret template exceeds its work limit")
 	}
 	b.work -= size
 	return nil
@@ -48,13 +48,13 @@ func (b *templateBudget) valueSize(value interface{}) (int, error) {
 	visit = func(v reflect.Value, depth int) error {
 		remaining -= 64
 		if remaining < 0 || depth > templateValueMaxDepth {
-			return fmt.Errorf("Secret template value exceeds its size or nesting limit")
+			return fmt.Errorf("secret template value exceeds its size or nesting limit")
 		}
 		if !v.IsValid() {
 			return nil
 		}
 		switch v.Kind() {
-		case reflect.Interface, reflect.Ptr:
+		case reflect.Interface, reflect.Pointer:
 			if !v.IsNil() {
 				return visit(v.Elem(), depth+1)
 			}
@@ -83,10 +83,10 @@ func (b *templateBudget) valueSize(value interface{}) (int, error) {
 				}
 			}
 		case reflect.Chan, reflect.Func, reflect.UnsafePointer:
-			return fmt.Errorf("Secret template value has unsupported type %s", v.Type())
+			return fmt.Errorf("secret template value has unsupported type %s", v.Type())
 		}
 		if remaining < 0 {
-			return fmt.Errorf("Secret template value exceeds its size limit")
+			return fmt.Errorf("secret template value exceeds its size limit")
 		}
 		return nil
 	}
@@ -201,15 +201,15 @@ func parseLimitedTemplate(name, source string, budget *templateBudget) (*templat
 		return nil, err
 	}
 	// This guard emits nothing and introduces no variables into the user's scope.
-	guard := template.Must(template.New("guard").Funcs(funcs).Parse(`{{if __secretTemplateStep}}{{end}}`)).Tree.Root.Nodes[0]
-	rangeGuard := template.Must(template.New("rangeGuard").Funcs(funcs).Parse(`{{__secretTemplateRange}}`)).Tree.Root.Nodes[0].(*parse.ActionNode).Pipe.Cmds[0]
+	guard := template.Must(template.New("guard").Funcs(funcs).Parse(`{{if __secretTemplateStep}}{{end}}`)).Root.Nodes[0]
+	rangeGuard := template.Must(template.New("rangeGuard").Funcs(funcs).Parse(`{{__secretTemplateRange}}`)).Root.Nodes[0].(*parse.ActionNode).Pipe.Cmds[0]
 	var instrument func(*parse.ListNode, int) error
 	instrument = func(list *parse.ListNode, depth int) error {
 		if list == nil {
 			return nil
 		}
 		if depth > templateValueMaxDepth {
-			return fmt.Errorf("Secret template exceeds its nesting limit")
+			return fmt.Errorf("secret template exceeds its nesting limit")
 		}
 		nodes := []parse.Node{guard}
 		for _, node := range list.Nodes {
@@ -240,7 +240,7 @@ func parseLimitedTemplate(name, source string, budget *templateBudget) (*templat
 		return nil
 	}
 	for _, associated := range t.Templates() {
-		if err := instrument(associated.Tree.Root, 0); err != nil {
+		if err := instrument(associated.Root, 0); err != nil {
 			return nil, err
 		}
 	}
@@ -251,7 +251,7 @@ func parseLimitedTemplate(name, source string, budget *templateBudget) (*templat
 // strings and comments do not need the per-byte allowance for template code.
 func checkTemplateSource(source string) error {
 	if len(source) > 2*int(templateOutputMaxBytes) {
-		return fmt.Errorf("Secret template source exceeds its size limit")
+		return fmt.Errorf("secret template source exceeds its size limit")
 	}
 	codeLeft, inAction, parens := 64*1024, false, 0
 	for i := 0; i < len(source); {
@@ -286,19 +286,20 @@ func checkTemplateSource(source string) error {
 				}
 			}
 		} else {
-			if source[i] == '(' {
+			switch source[i] {
+			case '(':
 				parens++
-			} else if source[i] == ')' {
+			case ')':
 				parens--
 			}
 			if parens > templateValueMaxDepth {
-				return fmt.Errorf("Secret template source exceeds its nesting limit")
+				return fmt.Errorf("secret template source exceeds its nesting limit")
 			}
 			codeLeft--
 			i++
 		}
 		if codeLeft < 0 {
-			return fmt.Errorf("Secret template source exceeds its complexity limit")
+			return fmt.Errorf("secret template source exceeds its complexity limit")
 		}
 	}
 	return nil
@@ -309,7 +310,7 @@ func sharedTemplateMap(v reflect.Value, seen map[uintptr]bool) bool {
 		return false
 	}
 	switch v.Kind() {
-	case reflect.Interface, reflect.Ptr:
+	case reflect.Interface, reflect.Pointer:
 		if !v.IsNil() {
 			return sharedTemplateMap(v.Elem(), seen)
 		}
@@ -343,11 +344,11 @@ func copyTemplateContainers(v reflect.Value) reflect.Value {
 		return v
 	}
 	switch v.Kind() {
-	case reflect.Interface, reflect.Ptr:
+	case reflect.Interface, reflect.Pointer:
 		if v.IsNil() {
 			return v
 		}
-		if v.Kind() == reflect.Ptr {
+		if v.Kind() == reflect.Pointer {
 			result := reflect.New(v.Type().Elem())
 			result.Elem().Set(copyTemplateContainers(v.Elem()))
 			return result
