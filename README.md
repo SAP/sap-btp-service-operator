@@ -611,7 +611,31 @@ Provided templates are then executed on a map with the following available attri
 | `instance.type` | The name of the associated service offering. |
 | `credentials.attributes(var)` | The content of the credentials depends on a service. For more details, refer to the documentation of the service you’re using. |
 
+#### Secret template limits
+
+To limit CPU and memory usage, each `secretTemplate` render enforces the following limits:
+
+| Resource | Limit |
+|----------|-------|
+| Template source | 2 MiB. |
+| Template code complexity | 64 KiB estimated budget, excluding literal text, comment contents, and quoted string contents. |
+| Rendered YAML | 1 MiB. |
+| Input and helper values | 1 MiB estimated size for the combined template input and for each helper's arguments and result, including per-value overhead. |
+| Nesting | 64 levels for values, template control structures, and parentheses. |
+| Execution steps | 10,000 internal steps shared by template preparation, execution, and helper calls. |
+| Execution deadline | 2 seconds, checked at execution checkpoints. A running helper is not interrupted, so this is not a hard timeout. |
+| Cumulative work | 8 MiB of estimated work per render, including repeated processing and allocation estimates. This is not a measured heap-memory limit. |
+| `until`, `untilStep`, and `seq` | 8,192 generated elements or numbers per call. |
+| Regex patterns | 4,096 bytes; pattern complexity also consumes the work budget. |
+| `regexFindAll`, `regexSplit`, and their `must` variants | 8,192 results per call. |
+
+Loops (`range`) and allowed helpers remain available within these budgets. Loop iterations consume steps even when they produce no output. Allocation checks reject excessive expansion in helpers such as `repeat` and `printf` before generating the expanded value. A template can therefore exceed a budget even if its rendered output is small.
+
+These limits apply whenever a template is rendered, including templates on existing bindings. Exceeding a limit returns a template error and prevents that Secret creation or update; an existing Secret is retained. Simplify the template or reduce the data it processes before retrying.
+
 Below are two examples demonstrating `ServiceBinding` and generated `Secret` resources. The first `ServiceBinding` example utilizes a custom template, while the second example combines a custom template with a predefined formatting option:
+
+The credential examples use `clientid` and `clientsecret`, as returned by Service Manager with client-secret authentication. For other services, use the exact credential keys returned by your service broker. The `quote` function escapes values as YAML strings, preserving punctuation, quotes, and newlines.
 
 #### Example of a binding with customized metadata and stringData sections
 
@@ -631,12 +655,12 @@ spec:
     kind: Secret
     metadata:
       labels:
-        service_plan: {{ .instance.plan }}
+        service_plan: {{ .instance.plan | quote }}
       annotations:
-        instance: {{ .instance.instance_name }}
+        instance: {{ .instance.instance_name | quote }}
     stringData:
-      USERNAME: {{ .credentials.client_id }}
-      PASSWORD: {{ .credentials.client_secret }}
+      USERNAME: {{ .credentials.clientid | quote }}
+      PASSWORD: {{ .credentials.clientsecret | quote }}
 ```
 
 **Secret**
@@ -651,7 +675,7 @@ metadata:
     instance: sample-instance
 stringData:
   USERNAME: admin
-  PASSWORD: ********
+  PASSWORD: "********"
 ```
 
 #### Example of a binding with customized metadata section and applied pre-existing formatting option for stringData (credentials as JSON object)
@@ -673,9 +697,9 @@ spec:
     kind: Secret
     metadata:
       labels:
-        service_plan: {{ .instance.plan }}
+        service_plan: {{ .instance.plan | quote }}
       annotations:
-        instance: {{ .instance.instance_name }}
+        instance: {{ .instance.instance_name | quote }}
 ```
 
 **Secret**
@@ -692,11 +716,11 @@ stringData:
   myCredentials: |
     {
       "uri": "https://my-service.authentication.eu10.hana.ondemand.com",
-      "client_id": "admin",
-      "client_secret": "********"
+      "clientid": "admin",
+      "clientsecret": "********"
     }
   instance_guid: your-sample-instance-guid # The service instance ID
-  instance_name: sample-binding # Taken from the service instance external_name field if set. Otherwise from metadata.name
+  instance_name: sample-instance # Taken from the service instance external_name field if set. Otherwise from metadata.name
   plan: sample-plan # The service plan name
   type: sample-service # The service offering name
 ```

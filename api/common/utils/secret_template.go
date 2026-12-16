@@ -284,7 +284,7 @@ var allowedSprigFunctions = map[string]interface{}{
 	"urlJoin":  nil,
 }
 
-// CreateSecretFromTemplate executes the template to create a secret objects, validates and returns it
+// CreateSecretFromTemplate renders and validates a Secret using bounded template execution.
 // The template needs to be a v1 Secret and in metadata labels and annotations are allowed only
 // Set templateOptions of the "text/template" package to specify the template behavior
 func CreateSecretFromTemplate(templateName, secretTemplate string, option string, data map[string]interface{}) (*corev1.Secret, error) {
@@ -347,7 +347,11 @@ func filteredFuncMap() template.FuncMap {
 }
 
 func executeTemplate(templateName, text, option string, parameters map[string]interface{}) ([]byte, error) {
-	t, err := ParseTemplate(templateName, text)
+	budget := newTemplateBudget()
+	if _, err := budget.valueSize(parameters); err != nil {
+		return nil, err
+	}
+	t, err := parseLimitedTemplate(templateName, text, budget)
 	if err != nil {
 		return nil, err
 	}

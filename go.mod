@@ -3,6 +3,7 @@ module github.com/SAP/sap-btp-service-operator
 go 1.27.4
 
 require (
+	dario.cat/mergo v1.0.2
 	github.com/evanphx/json-patch/v5 v5.9.11
 	github.com/go-logr/logr v1.4.4
 	github.com/go-sprout/sprout v1.1.2
@@ -22,7 +23,6 @@ require (
 )
 
 require (
-	dario.cat/mergo v1.0.2 // indirect
 	github.com/Masterminds/semver/v3 v3.4.0 // indirect
 	github.com/beorn7/perks v1.0.1 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
