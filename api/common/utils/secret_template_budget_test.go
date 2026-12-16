@@ -162,3 +162,108 @@ func TestTemplateBudgetBoundaries(t *testing.T) {
 		t.Fatalf("map sorting escaped work budget: %v", err)
 	}
 }
+
+func TestTemplatePrintfRejectsCollectionExpansionBeforeFormatting(t *testing.T) {
+	values := make([]int, 64)
+	entries := make(map[int]int, 32)
+	for i := 0; i < 32; i++ {
+		entries[i] = i
+	}
+	for _, tc := range []struct {
+		name, format string
+		args         []interface{}
+	}{
+		{"slice width", "%262144d", []interface{}{values}},
+		{"array precision", "%.262144d", []interface{}{[64]int{}}},
+		{"dynamic width", "%*d", []interface{}{262144, values}},
+		{"negative width", "%*d", []interface{}{-262144, values}},
+		{"indexed precision", "%.[2]*[1]d", []interface{}{values, 262144}},
+		{"nested values", "%262144d", []interface{}{[]interface{}{values}}},
+		{"map keys and values", "%262144d", []interface{}{entries}},
+		{"struct fields", "%262144d", []interface{}{struct{ Values []int }{values}}},
+		{"pointer", "%262144d", []interface{}{&values}},
+		{"reused argument", "%65536[1]d %65536[1]d", []interface{}{values}},
+		{"complex components", "%262144f", []interface{}{make([]complex128, 32)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			called := false
+			printf := newTemplateBudget().guard("printf", func(string, ...interface{}) string {
+				called = true
+				return ""
+			}).(func(string, ...interface{}) (string, error))
+			_, err := printf(tc.format, tc.args...)
+			if called || err == nil || !strings.Contains(err.Error(), "allocation limit") {
+				t.Fatalf("formatter called: %v, error: %v; want rejection before formatting", called, err)
+			}
+		})
+	}
+	_, err := executeTemplate("printf expansion", `{{ printf "%262144d" (until 64) }}`, "missingkey=error", nil)
+	if err == nil || !strings.Contains(err.Error(), "allocation limit") {
+		t.Fatalf("expected allocation limit, got %v", err)
+	}
+}
+
+func TestTemplatePrintfCollectionCompatibility(t *testing.T) {
+	for _, tc := range []struct {
+		format string
+		args   []interface{}
+	}{
+		{"%4d", []interface{}{[]int{1, 2, 3}}},
+		{"%[2]*.[1]*[3]f", []interface{}{2, 8, []float64{1.234, 5.678}}},
+		{"%4d", []interface{}{map[int][]int{1: {2, 3}}}},
+		{"%262144d %v", []interface{}{1, make([]int, 64)}},
+		{"%2s", []interface{}{strings.Repeat("x", 100000)}},
+		{"%4[1]d %3[1]d %%", []interface{}{[]int{1, 2}}},
+	} {
+		printf := newTemplateBudget().guard("printf", fmt.Sprintf).(func(string, ...interface{}) (string, error))
+		got, err := printf(tc.format, tc.args...)
+		want := fmt.Sprintf(tc.format, tc.args...)
+		if err != nil || got != want {
+			t.Fatalf("%s: output matches: %v, error: %v", tc.format, got == want, err)
+		}
+	}
+}
+
+func TestTemplateMergePreservesSharedMaps(t *testing.T) {
+	for _, name := range []string{"merge", "mustMerge", "mergeOverwrite", "mustMergeOverwrite"} {
+		for i, source := range []string{
+			`{{ $x := dict "value" "one" }}{{ $src := dict "a" $x "b" $x }}{{ $dst := %s (dict) $src }}{{ $_ := set $x "value" "two" }}{{ $dst.a.value }} {{ $dst.b.value }}`,
+			`{{ $x := dict "value" "one" }}{{ $dst := %s (dict) (dict "a" $x) (dict "b" $x) }}{{ $_ := set $dst.a "value" "two" }}{{ $x.value }} {{ $dst.b.value }}`,
+			`{{ $x := dict "value" "one" }}{{ $dst := %s (dict "a" $x) (dict "b" $x) }}{{ $_ := set $x "value" "two" }}{{ $dst.a.value }} {{ $dst.b.value }}`,
+			`{{ $x := dict "value" "one" }}{{ $dst := %s (dict "a" $x "b" $x) (dict "c" $x) }}{{ $_ := set $dst.c "value" "two" }}{{ $dst.a.value }} {{ $dst.b.value }}`,
+			`{{ $x := dict "value" "one" }}{{ $src := dict "a" $x "b" $x }}{{ $dst := %s $src $src }}{{ $_ := set $x "value" "two" }}{{ $dst.a.value }} {{ $dst.b.value }}`,
+			`{{ $x := dict "value" "one" }}{{ $dst := %s (dict) (dict "a" (list $x) "b" $x) }}{{ $_ := set $x "value" "two" }}{{ (index $dst.a 0).value }} {{ $dst.b.value }}`,
+			`{{ $x := dict "value" "one" }}{{ $dst := %s (dict "a" $x "b" $x) (dict "a" (dict "value" "two")) }}{{ $dst.a.value }} {{ $dst.b.value }}`,
+		} {
+			t.Run(fmt.Sprintf("%s/%d", name, i), func(t *testing.T) {
+				source = fmt.Sprintf(source, name)
+				original := template.Must(template.New("original").Funcs(filteredFuncMap()).Parse(source))
+				var want bytes.Buffer
+				if err := original.Execute(&want, nil); err != nil {
+					t.Fatal(err)
+				}
+				got, err := executeTemplate("limited", source, "missingkey=error", nil)
+				if err != nil || string(got) != want.String() {
+					t.Fatalf("got %q, %v; want %q", got, err, want.String())
+				}
+			})
+		}
+	}
+}
+
+func TestTemplateMergeRejectsCycles(t *testing.T) {
+	for _, name := range []string{"merge", "mustMerge", "mergeOverwrite", "mustMergeOverwrite"} {
+		for i, source := range []string{
+			`{{ $d := dict }}{{ $_ := %s $d (dict "self" $d) }}`,
+			`{{ $d := dict }}{{ $_ := %s $d (dict "self" $d) (dict "self" $d) }}`,
+			`{{ $x := dict }}{{ $d := dict "a" $x "b" $x }}{{ $s := dict }}{{ $_ := %s $d (dict "a" (dict "x" $s)) (dict "b" (dict "x" (dict "ref" $s))) }}`,
+		} {
+			t.Run(fmt.Sprintf("%s/%d", name, i), func(t *testing.T) {
+				_, err := executeTemplate("cyclic merge", fmt.Sprintf(source, name), "missingkey=error", nil)
+				if err == nil || !strings.Contains(err.Error(), "limit") {
+					t.Fatalf("expected a limit error, got %v", err)
+				}
+			})
+		}
+	}
+}

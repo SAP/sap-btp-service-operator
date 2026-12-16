@@ -7,6 +7,8 @@ import (
 	"text/template"
 	"text/template/parse"
 	"time"
+
+	"dario.cat/mergo"
 )
 
 const (
@@ -130,18 +132,14 @@ func (b *templateBudget) guard(name string, fn interface{}) interface{} {
 		if err := b.beforeCall(name, values, size); err != nil {
 			return fail(err)
 		}
-		if strings.Contains(strings.ToLower(name), "merge") && sharedTemplateMap(reflect.ValueOf(values), map[uintptr]bool{}) {
-			// Independent source trees prevent a merge from creating cycles while
-			// it is still traversing aliased source and destination dictionaries.
-			mapTemplateArguments(t, args, func(index int, v reflect.Value) reflect.Value {
-				if index == 0 {
-					return v
-				}
-				return copyTemplateContainers(v)
-			})
-		}
 		var result []reflect.Value
-		if t.IsVariadic() {
+		if strings.Contains(strings.ToLower(name), "merge") && sharedTemplateMap(reflect.ValueOf(values), map[uintptr]bool{}) {
+			merged, err := b.mergeSharedTemplateMaps(name, values)
+			if err != nil {
+				return fail(err)
+			}
+			result = []reflect.Value{reflect.ValueOf(merged)}
+		} else if t.IsVariadic() {
 			result = f.CallSlice(args)
 		} else {
 			result = f.Call(args)
@@ -339,42 +337,41 @@ func sharedTemplateMap(v reflect.Value, seen map[uintptr]bool) bool {
 	return false
 }
 
-func copyTemplateContainers(v reflect.Value) reflect.Value {
-	if !v.IsValid() {
-		return v
+// Use the same merger and options as Sprout, retaining its map-sharing semantics.
+// Check aliased inputs during traversal because a merge can create a cycle before
+// returning to the normal result-size check.
+func (b *templateBudget) mergeSharedTemplateMaps(name string, values []interface{}) (map[string]interface{}, error) {
+	dest := values[0].(map[string]interface{})
+	options := []func(*mergo.Config){mergo.WithoutDereference, mergo.WithTransformers(templateMergeGuard{b, values})}
+	if strings.Contains(strings.ToLower(name), "overwrite") {
+		options = append(options, mergo.WithOverride)
 	}
-	switch v.Kind() {
-	case reflect.Interface, reflect.Pointer:
-		if v.IsNil() {
-			return v
+	for _, source := range values[1:] {
+		if err := mergo.Merge(&dest, source.(map[string]interface{}), options...); err != nil {
+			return nil, err
 		}
-		if v.Kind() == reflect.Pointer {
-			result := reflect.New(v.Type().Elem())
-			result.Elem().Set(copyTemplateContainers(v.Elem()))
-			return result
-		}
-		result := reflect.New(v.Type()).Elem()
-		result.Set(copyTemplateContainers(v.Elem()))
-		return result
-	case reflect.Map:
-		if v.IsNil() {
-			return v
-		}
-		result := reflect.MakeMapWithSize(v.Type(), v.Len())
-		iter := v.MapRange()
-		for iter.Next() {
-			result.SetMapIndex(iter.Key(), copyTemplateContainers(iter.Value()))
-		}
-		return result
-	case reflect.Slice:
-		if v.IsNil() {
-			return v
-		}
-		result := reflect.MakeSlice(v.Type(), v.Len(), v.Len())
-		for i := 0; i < v.Len(); i++ {
-			result.Index(i).Set(copyTemplateContainers(v.Index(i)))
-		}
-		return result
+		values[0] = dest
 	}
-	return v
+	return dest, nil
+}
+
+type templateMergeGuard struct {
+	budget *templateBudget
+	values []interface{}
+}
+
+func (g templateMergeGuard) Transformer(_ reflect.Type) func(reflect.Value, reflect.Value) error {
+	_, err := g.budget.step()
+	if err == nil {
+		var size int
+		size, err = g.budget.valueSize(g.values)
+		if err == nil {
+			err = g.budget.reserve(size)
+		}
+	}
+	if err != nil {
+		return func(reflect.Value, reflect.Value) error { return err }
+	}
+	// A nil transformer leaves the library's normal merge behavior intact.
+	return nil
 }

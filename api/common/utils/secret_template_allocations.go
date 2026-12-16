@@ -235,6 +235,11 @@ func (b *templateBudget) beforeCall(name string, args []interface{}, inputSize i
 // Follow fmt's width/precision argument selection without formatting anything.
 func (b *templateBudget) checkPrintf(format string, args []interface{}, size int) error {
 	index, arg, width, verbs := 0, 0, 0, 0
+	padding := 0
+	elements := make([]int, len(args))
+	for i, value := range args {
+		elements[i] = templateFormattingElements(reflect.ValueOf(value))
+	}
 	number := func() (int, error) {
 		n := 0
 		for index < len(format) && format[index] >= '0' && format[index] <= '9' {
@@ -296,6 +301,7 @@ func (b *templateBudget) checkPrintf(format string, args []interface{}, size int
 		}
 		index++
 		verbs++
+		width = 0
 		for index < len(format) && strings.ContainsRune("#0+- ", rune(format[index])) {
 			index++
 		}
@@ -335,14 +341,49 @@ func (b *templateBudget) checkPrintf(format string, args []interface{}, size int
 		}
 		if index < len(format) {
 			if format[index] != '%' && arg < len(args) {
+				// fmt applies width and precision recursively to collection elements,
+				// including map keys and values, rather than to the collection once.
+				count := elements[arg]
+				if width > (b.work-padding)/count {
+					return templateAllocationError()
+				}
+				padding += width * count
 				arg++
 			}
 			_, runeSize := utf8.DecodeRuneInString(format[index:])
 			index += runeSize
 		}
 	}
-	if len(format) > b.work || (verbs > 0 && width+6*size+64 > (b.work-len(format))/verbs) {
+	if len(format) > b.work-padding || (verbs > 0 && 6*size+64 > (b.work-padding-len(format))/verbs) {
 		return templateAllocationError()
 	}
-	return b.reserve(len(format) + verbs*(width+6*size+64))
+	return b.reserve(len(format) + padding + verbs*(6*size+64))
+}
+
+// Arguments have already passed valueSize, which bounds traversal depth and work.
+// Count repeated references separately, as fmt prints each occurrence.
+func templateFormattingElements(value reflect.Value) int {
+	count := 0
+	switch value.Kind() {
+	case reflect.Interface, reflect.Pointer:
+		if !value.IsNil() {
+			count = templateFormattingElements(value.Elem())
+		}
+	case reflect.Map:
+		iter := value.MapRange()
+		for iter.Next() {
+			count += templateFormattingElements(iter.Key()) + templateFormattingElements(iter.Value())
+		}
+	case reflect.Array, reflect.Slice:
+		for i := 0; i < value.Len(); i++ {
+			count += templateFormattingElements(value.Index(i))
+		}
+	case reflect.Struct:
+		for i := 0; i < value.NumField(); i++ {
+			count += templateFormattingElements(value.Field(i))
+		}
+	case reflect.Complex64, reflect.Complex128:
+		count = 2 // Real and imaginary components are formatted separately.
+	}
+	return max(1, count)
 }
