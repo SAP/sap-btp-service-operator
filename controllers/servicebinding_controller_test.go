@@ -24,6 +24,7 @@ import (
 	. "github.com/onsi/ginkgo"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -178,7 +179,10 @@ var _ = Describe("ServiceBinding controller", func() {
 				It("should fail", func() {
 					_, err := createBindingWithoutAssertions(ctx, bindingName, bindingTestNamespace, "", "", "", "", false)
 					Expect(err).To(HaveOccurred())
-					Expect(err.Error()).To(ContainSubstring("spec.serviceInstanceName in body should be at least 1 chars long"))
+					Expect(apierrors.IsInvalid(err)).To(BeTrue())
+					var statusErr *apierrors.StatusError
+					Expect(errors.As(err, &statusErr)).To(BeTrue())
+					Expect(statusErr.ErrStatus.Details.Causes).To(ContainElement(HaveField("Field", "spec.serviceInstanceName")))
 				})
 			})
 
@@ -1613,8 +1617,11 @@ stringData:
 
 		Context("cred rotation", func() {
 			BeforeEach(func() {
+				// Keep backup lookups isolated from other tests using fakeBindingID.
+				bindingID := uuid.NewString()
+				fakeClient.BindReturns(&smClientTypes.ServiceBinding{ID: bindingID, Credentials: json.RawMessage(`{"secret_key": "secret_value"}`)}, "", nil)
 				fakeClient.RenameBindingReturns(nil, nil)
-				crossBinding = createAndValidateBinding(ctx, bindingName, bindingTestNamespace, instanceName, testNamespace, "cross-binding-external-name", "", fakeBindingID)
+				crossBinding = createAndValidateBinding(ctx, bindingName, bindingTestNamespace, instanceName, testNamespace, "cross-binding-external-name", "", bindingID)
 				fakeClient.ListBindingsStub = func(params *sm.Parameters) (*smClientTypes.ServiceBindings, error) {
 					if params == nil || params.FieldQuery == nil || len(params.FieldQuery) == 0 {
 						return nil, nil
@@ -1624,7 +1631,7 @@ stringData:
 						return &smClientTypes.ServiceBindings{
 							ServiceBindings: []smClientTypes.ServiceBinding{
 								{
-									ID:          fakeBindingID,
+									ID:          bindingID,
 									Ready:       true,
 									Credentials: json.RawMessage("{\"secret_key2\": \"secret_value2\"}"),
 									LastOperation: &smClientTypes.Operation{
@@ -1680,6 +1687,8 @@ stringData:
 				}, timeout, interval).Should(BeTrue())
 				oldBinding := bindingList.Items[0]
 				Expect(oldBinding.Spec.CredRotationPolicy.Enabled).To(BeFalse())
+				Expect(oldBinding.Annotations[common.StaleBindingOrigBindingNameAnnotation]).To(Equal(crossBinding.Name))
+				waitForResourceToBeReady(ctx, &oldBinding)
 
 				secret = getSecret(ctx, oldBinding.Spec.SecretName, bindingTestNamespace, true)
 				val = secret.Data["secret_key2"]
