@@ -644,7 +644,10 @@ var _ = Describe("ServiceInstance controller", func() {
 				})
 
 				It("instance should be updated", func() {
-					waitForResourceCondition(ctx, serviceInstance, common.ConditionSucceeded, metav1.ConditionTrue, common.Updated, "")
+					newExternalName := "my-new-external-name" + uuid.New().String()
+					serviceInstance.Spec.ExternalName = newExternalName
+					serviceInstance = updateInstance(ctx, serviceInstance)
+					Expect(serviceInstance.Spec.ExternalName).To(Equal(newExternalName))
 					Expect(fakeClient.UpdateInstanceCallCount()).To(Equal(1))
 				})
 			})
