@@ -4,3 +4,14 @@ metadata:
   name: sample-binding-1
 spec:
   serviceInstanceName: sample-instance-1
+  secretTemplate: |
+    apiVersion: v1
+    kind: Secret
+    metadata:
+      labels:
+        service_plan: some-plan
+      annotations:
+        instance: {{ .instance.instance_name | quote }}
+    stringData:
+      USERNAME: {{ .credentials.clientid | quote }}
+      PASSWORD: {{ .credentials.clientsecret | quote }}
