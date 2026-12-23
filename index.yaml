@@ -2,6 +2,15 @@ apiVersion: v1
 entries:
   sap-btp-operator:
   - apiVersion: v2
+    appVersion: v0.12.7
+    created: "2026-12-23T15:31:09.632037379Z"
+    description: A Helm chart for SAP BTP Operator for Kubernetes
+    digest: 64780789b5b1fa605fb7e0e1f36aa0f7d8593884e953e7c434c22ef91e8bac79
+    name: sap-btp-operator
+    urls:
+    - https://github.com/SAP/sap-btp-service-operator/releases/download/v0.12.7/sap-btp-operator-v0.12.7.tgz
+    version: v0.12.7
+  - apiVersion: v2
     appVersion: v0.12.6
     created: "2026-11-17T14:35:00.346989416Z"
     description: A Helm chart for SAP BTP Operator for Kubernetes
@@ -901,4 +910,4 @@ entries:
     urls:
     - https://github.com/SAP/sap-btp-service-operator/releases/download/v0.1.16/sap-btp-operator-v0.1.16.tgz
     version: v0.1.16
-generated: "2026-11-17T14:35:00.34600236Z"
+generated: "2026-12-23T15:31:09.631482451Z"
