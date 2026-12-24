@@ -23,7 +23,6 @@ type Config struct {
 	EnableNamespaceSecrets bool          `envconfig:"enable_namespace_secrets"`
 	EnableLimitedCache     bool          `envconfig:"enable_limited_cache"`
 	ClusterID              string        `envconfig:"cluster_id"`
-	InitialClusterID       string        `envconfig:"initial_cluster_id"`
 	RetryBaseDelay         time.Duration `envconfig:"retry_base_delay"`
 	RetryMaxDelay          time.Duration `envconfig:"retry_max_delay"`
 }

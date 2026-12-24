@@ -29,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
@@ -145,12 +146,11 @@ func main() {
 		os.Exit(1)
 	}
 
-	if len(config.Get().InitialClusterID) == 0 {
-		setupLog.Info("cluster secret not found, creating it")
-		createClusterSecret(mgr.GetClient())
-	} else if config.Get().InitialClusterID != config.Get().ClusterID {
-		panic(fmt.Sprintf("ClusterID changed, which is not supported. Please redeploy with --set cluster.id=%s", config.Get().InitialClusterID))
+	if err := ensureClusterID(mgr.GetAPIReader(), mgr.GetClient(), config.Get()); err != nil {
+		setupLog.Error(err, "unable to initialize cluster ID")
+		os.Exit(1)
 	}
+	setupLog.Info(fmt.Sprintf("starting with cluster id %s", config.Get().ClusterID))
 
 	var nonCachedClient client.Client
 	if config.Get().EnableLimitedCache {
@@ -227,16 +227,31 @@ func main() {
 
 }
 
-func createClusterSecret(client client.Client) {
+func ensureClusterID(reader client.Reader, writer client.Writer, cfg config.Config) error {
+	ctx := context.Background()
+	key := client.ObjectKey{Name: "sap-btp-operator-clusterid", Namespace: cfg.ReleaseNamespace}
 	clusterSecret := &v1.Secret{}
-	clusterSecret.Name = "sap-btp-operator-clusterid"
-	clusterSecret.Namespace = config.Get().ReleaseNamespace
-	clusterSecret.Labels = map[string]string{common.ManagedByBTPOperatorLabel: "true", common.ClusterSecretLabel: "true"}
-	clusterSecret.StringData = map[string]string{"INITIAL_CLUSTER_ID": config.Get().ClusterID}
-	clusterSecret.Labels = map[string]string{common.ManagedByBTPOperatorLabel: "true"}
-	if err := client.Create(context.Background(), clusterSecret); err != nil {
-		setupLog.Error(err, "failed to create cluster secret")
+	err := reader.Get(ctx, key, clusterSecret)
+	if apierrors.IsNotFound(err) {
+		clusterSecret.Name = key.Name
+		clusterSecret.Namespace = key.Namespace
+		clusterSecret.Labels = map[string]string{common.ManagedByBTPOperatorLabel: "true"}
+		clusterSecret.Data = map[string][]byte{"INITIAL_CLUSTER_ID": []byte(cfg.ClusterID)}
+		err = writer.Create(ctx, clusterSecret)
+		if apierrors.IsAlreadyExists(err) {
+			// Another replica may have created the Secret during startup.
+			clusterSecret = &v1.Secret{}
+			err = reader.Get(ctx, key, clusterSecret)
+		}
 	}
+	if err != nil {
+		return fmt.Errorf("failed to read or create cluster secret: %w", err)
+	}
+	initialClusterID := string(clusterSecret.Data["INITIAL_CLUSTER_ID"])
+	if initialClusterID != cfg.ClusterID {
+		return fmt.Errorf("cluster ID changed, which is not supported. Please redeploy with --set cluster.id=%s", initialClusterID)
+	}
+	return nil
 }
 
 // getFipsCompliantConfig creates a FIPS-compliant Kubernetes rest.Config
