@@ -24,7 +24,7 @@ ARG GOFIPS140
 RUN CGO_ENABLED=0 GOFIPS140=v1.0.0 GOOS=$TARGETOS GOARCH=$TARGETARCH GO111MODULE=on go build -a -o manager main.go
 
 
-FROM alpine:3.24
+FROM alpine:3.25
 
 WORKDIR /
 COPY --from=builder /workspace/manager .
